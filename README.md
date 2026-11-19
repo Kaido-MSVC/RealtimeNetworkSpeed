@@ -1,12 +1,11 @@
 # 即時網路速度（RealtimeNetworkSpeed）
 
+最新版本：**v1.3.3**（2026-11-12）。[正式下載與全部附件](https://github.com/Kaido-MSVC/RealtimeNetworkSpeed/releases/tag/v1.3.3)。
 
 **v1.3.0 新增 F10**：「清除歷史流量…」可按網卡／監控範圍及近 7／30 天、自訂日期或全部日期刪除。可先匯出 CSV，確認預設取消；與「清空本次統計」分開，清除後新的有效取樣繼續累積。已通過使用者本機驗收。
 Windows x64 即時顯示網路卡下載／上傳速度的小工具。正式 CMake 建置使用 C++23／Qt 6 Widgets，透過 Windows `GetIfTable2`（iphlpapi）讀取網卡計數器，圖表以 QPainter 繪製，不依賴 Qt Charts。
 
 作者：**Kaido-MSVC**。本程式完全在本機執行，不連網、不上傳任何資料。
-
-最新版本：**v1.3.3**（2026-11-12）。[正式下載與全部附件](https://github.com/Kaido-MSVC/RealtimeNetworkSpeed/releases/tag/v1.3.3)。
 
 ### v1.3.3 建置可重現性與防護強化
 - 正式建置腳本固定 MSVC 工具集 14.52.37025，每次 configure 都重新偵測編譯器，舊 build 快取不再造成失敗。
