@@ -2,7 +2,7 @@
       [string]$BuildDirectory, [switch]$Ninja,
       [string]$Toolset = 'version=14.52.37025')
 # 建置、測試並打包「即時網路速度」。輸出同時寫入 build-log.txt。
-# 可用環境變數 QT_DIR 指定 Qt（例如 C:\Qt\6.12.0\msvc2022_64）。
+# 可用環境變數 QT_DIR 指定 Qt（例如 C:\Qt\6.12.1\msvc2022_64）。
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if (($BuildDirectory -or $Ninja) -and -not $BuildOnly) {
@@ -34,7 +34,7 @@ try {
     }
     if (-not $qt) { throw '找不到 Qt 6 官方 MSVC x64（D:\qt 或 C:\Qt），請設定環境變數 QT_DIR 後再執行' }
     # 發行包內的 Qt 版本必須與 licenses\授權說明.txt 一致
-    $expectedQt = '6.12.0'
+    $expectedQt = '6.12.1'
     $qtVersion = (& (Join-Path $qt 'bin\qtpaths6.exe') --qt-query QT_VERSION 2>$null | Select-Object -First 1)
     if ($qtVersion -notmatch '^6\.12\.\d+$') { throw "僅支援 Qt 6.12.x，目前為 $qtVersion" }
     # 僅建置允許 6.12.x；打包仍須與既有授權材料所記錄的版本一致。
@@ -104,8 +104,10 @@ try {
     # 只保留程式用得到的 Qt 元件（程式使用 Core／Gui／Widgets／Network（本機介面資訊）；圖示只需要 ICO 外掛）
     # Qt6Pdf（含 PDFium）、Qt6Svg、iconengines 由 windeployqt 依外掛連帶帶入；
     # opengl32sw.dll（Mesa）、D3Dcompiler_47.dll、dxcompiler.dll／dxil.dll 是 OpenGL／D3D 備援，Widgets 軟體繪圖用不到
+    # vc_redist.x64.exe：windeployqt 有時會附上安裝程式；執行階段 DLL 已逐檔隨附，不需要
     foreach ($unused in @('tls', 'networkinformation', 'generic', 'Qt6Pdf.dll', 'Qt6Svg.dll',
-                          'iconengines', 'opengl32sw.dll', 'D3Dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll')) {
+                          'iconengines', 'opengl32sw.dll', 'D3Dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll',
+                          'vc_redist.x64.exe')) {
         $path = Join-Path $dist $unused
         if (Test-Path $path) { Remove-Item $path -Recurse -Force; Log "移除未使用：$unused" }
     }
@@ -176,7 +178,7 @@ try {
     # 原始碼：專案根目錄的 .cpp／.h 自動納入（不往下找，避免包進 build、backup 等資料夾）；
     # 其他建置需要的檔案列在下面，新增資源或設定檔時要一併加進清單
     $sourceFiles = @('main.cpp', 'CMakeLists.txt', 'RealtimeNetworkSpeed.pro', 'app.rc', 'app.ico',
-                     'app_resources.qrc', 'arrow-down.png', 'LICENSE', 'README.md', 'build-and-test.ps1', 'build-and-test.cmd', 'build-installer.ps1', 'CHANGELOG.md', 'DEVELOPMENT-v1.3.1.md', 'DEVELOPMENT-CXX23.md', 'RELEASE-v1.3.1.md', 'RELEASE-v1.3.2.md', 'RELEASE-v1.3.3.md')
+                     'app_resources.qrc', 'arrow-down.png', 'LICENSE', 'README.md', 'build-and-test.ps1', 'build-and-test.cmd', 'build-installer.ps1', 'CHANGELOG.md', 'DEVELOPMENT-v1.3.1.md', 'DEVELOPMENT-CXX23.md', 'RELEASE-v1.3.1.md', 'RELEASE-v1.3.2.md', 'RELEASE-v1.3.3.md', 'RELEASE-v1.4.0.md')
     foreach ($file in $sourceFiles) { if (-not (Test-Path (Join-Path $root $file))) { throw "原始碼缺少 $file" } }
     $sourceFiles += Get-ChildItem $root -File | Where-Object { $_.Extension -in '.cpp', '.h' } | ForEach-Object Name
     $sourceFiles += Get-RelativeFiles $root @('tests', 'licenses', 'installer')

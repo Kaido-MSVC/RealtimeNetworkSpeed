@@ -1,5 +1,14 @@
 # 版本紀錄
 
+## v1.4.0 — 2026-12-17
+
+- 主視窗改為「即時網速」「流量統計」「設定」三個分頁，網速與流量分開顯示；網卡、顯示單位、網卡資訊與「關於／授權」固定在分頁上方，「暫停監控、清空本次統計、匯出 CSV…」固定在底部。程式會記住上次選的分頁（新增設定鍵 `window/tab`）。既有功能、設定鍵與資料格式不變；F10 在任何分頁都可使用。
+- 「流量統計」改為摘要卡片與每日流量圖：今日、本月、本次累積各一張卡片，以合計為主數字，1 GB 以上改以 GB 顯示；圖表可選最近 7／30 天並記住選擇（新增設定鍵 `traffic/days`），預設跟隨上方網卡，也可查看其他有歷史紀錄的監控範圍。
+- 移除「歷史流量」對話方塊，監控範圍選擇及 7 天／30 天／全部保留歷史的 CSV 匯出併入「流量統計」分頁。
+- 下載箭頭一律為藍色、上傳箭頭一律為綠色（卡片、平均／峰值、迷你視窗），並消除箭頭邊緣因 ClearType 產生的橘色邊。
+- 隨附的 Qt 由 6.12.0 更新為官方修補版 6.12.1（內含 FreeType 2.15.0、HarfBuzz 15.1.0、libpng 1.6.59、PCRE2 10.49、zlib 1.4 等），授權說明與第三方元件清單同步更新。MSVC 工具集維持 14.52.37025。
+- English: The main window is now organized into three tabs (live speed, traffic statistics, settings), so speed and traffic are shown separately. Adapter, unit, adapter info and About stay above the tabs; pause, reset and CSV export stay at the bottom. The last selected tab is remembered in the new `window/tab` key. The traffic tab now shows summary cards (today, this month, this session) and a daily chart for the last 7 or 30 days, remembered in the new `traffic/days` key. The separate history dialog is removed; its scope selection and CSV export are now in this tab. Download arrows are always blue and upload arrows always green. Existing features, setting keys and data formats are unchanged, and F10 works from every tab. Qt is updated from 6.12.0 to 6.12.1, with license documents updated to match.
+
 ## v1.3.3 — 2026-11-12
 
 - 正式腳本的 Visual Studio 產生器固定 MSVC 工具集 14.52.37025（可用 `-Toolset` 指定），CRT 備援依同一版本選擇。

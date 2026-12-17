@@ -70,6 +70,12 @@
 #include "traffic.h"
 #include "history.h"
 #include <QSlider>
+#include <QAbstractTextDocumentLayout>
+#include <QTextDocument>
+#include <QGroupBox>
+#include <QShortcut>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTimeZone>
 #include "version.h"
 
@@ -195,6 +201,55 @@ static bool writeCsv(const QString &path, const std::deque<CsvRecord> &records, 
     return true;
 }
 
+// 下載／上傳的代表色：卡片、圖表與所有 ↓↑ 箭頭共用。
+static constexpr char downloadColor[] = "#0878e8";
+static constexpr char uploadColor[] = "#13a878";
+
+// 箭頭筆畫很細，ClearType 會在邊緣產生橘、藍色邊，看起來像另一種顏色。Qt 6.12 在 Windows 會忽略
+// QFont::NoSubpixelAntialias，因此先把文字畫到透明圖層（只會用灰階平滑）再貼上。
+class ArrowLabel final : public QLabel {
+public:
+    ArrowLabel() { setTextFormat(Qt::RichText); }
+protected:
+    void paintEvent(QPaintEvent *event) override {
+        QFrame::paintEvent(event);
+        const qreal ratio = devicePixelRatioF();
+        QImage layer((QSizeF(size()) * ratio).toSize(), QImage::Format_ARGB32_Premultiplied);
+        if (layer.isNull()) return;
+        layer.setDevicePixelRatio(ratio);
+        layer.fill(Qt::transparent);
+        {
+            QPainter painter(&layer);
+            QTextDocument document;
+            document.setDocumentMargin(0);
+            document.setDefaultFont(font());
+            document.setHtml(text());
+            document.setTextWidth(width());
+            QAbstractTextDocumentLayout::PaintContext context;
+            context.palette = palette();
+            context.palette.setColor(QPalette::Text, palette().color(foregroundRole()));
+            painter.translate(0, (height() - document.size().height()) / 2);
+            document.documentLayout()->draw(&painter, context);
+        }
+        QPainter(this).drawImage(0, 0, layer);
+    }
+};
+static void setArrowText(QLabel *label, const QString &plain) {
+    const auto arrow = [](const char *color, const QString &text) {
+        return QStringLiteral("<span style=\"color:%1;font-weight:700\">%2</span>").arg(QLatin1String(color), text);
+    };
+    // pre-wrap 保留全形空白；純文字先跳脫，網卡名稱不會被當成 HTML。
+    QString html = plain.toHtmlEscaped();
+    html.replace(QStringLiteral("\n"), QStringLiteral("<br>"));
+    html.replace(QStringLiteral("↓"), arrow(downloadColor, QStringLiteral("↓")));
+    html.replace(QStringLiteral("↑"), arrow(uploadColor, QStringLiteral("↑")));
+    label->setText(QStringLiteral("<div style=\"white-space:pre-wrap\">%1</div>").arg(html));
+}
+static QString formatTraffic(double bytes) {
+    return bytes >= 1e9 ? QStringLiteral("%1 GB").arg(bytes / 1e9, 0, 'f', 2)
+                        : QStringLiteral("%1 MB").arg(bytes / 1e6, 0, 'f', 3);
+}
+
 class SpeedChart final : public QWidget {
     friend struct Verification;
 public:
@@ -318,7 +373,7 @@ protected:
             }
             p.setPen(QPen(color,2)); p.drawPath(path);
         };
-        drawSeries(false,QColor("#0878e8")); drawSeries(true,QColor("#13a878"));
+        drawSeries(false,QColor(downloadColor)); drawSeries(true,QColor(uploadColor));
     }
 
 private:
@@ -352,8 +407,8 @@ protected:
         for(int i=0;i<count;++i) {
             const QDate date=today.addDays(i-count+1); const auto d=store->totals(scope,date,date);
             const double x=left+i*slot;
-            p.fillRect(QRectF(x+slot*.12,bottom-(bottom-30)*d.down/top,slot*.34,(bottom-30)*d.down/top),QColor("#0878e8"));
-            p.fillRect(QRectF(x+slot*.5,bottom-(bottom-30)*d.up/top,slot*.34,(bottom-30)*d.up/top),QColor("#13a878"));
+            p.fillRect(QRectF(x+slot*.12,bottom-(bottom-30)*d.down/top,slot*.34,(bottom-30)*d.down/top),QColor(downloadColor));
+            p.fillRect(QRectF(x+slot*.5,bottom-(bottom-30)*d.up/top,slot*.34,(bottom-30)*d.up/top),QColor(uploadColor));
             if(count==7 || i%5==0 || i==count-1) { p.setPen(QColor("#617089")); p.drawText(QRectF(x-8,bottom+6,std::max(45.0,slot+16),30),Qt::AlignLeft,date.toString("MM/dd")); }
         }
     }
@@ -385,29 +440,34 @@ public:
         setStyleSheet(QStringLiteral("QWidget { background:#f3f6fb; color:#172033; font-family:'Microsoft JhengHei UI'; }"));
 
         auto *outer = new QVBoxLayout(this);
-        outer->setContentsMargins(0, 0, 0, 12);
-        auto *scroll = new QScrollArea(this);
-        scroll->setObjectName(QStringLiteral("contentScroll"));
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        auto *content = new QWidget;
-        scroll->setWidget(content);
-        outer->addWidget(scroll, 1);
-        auto *layout = new QVBoxLayout(content);
-        layout->setContentsMargins(26, 22, 26, 18);
-        layout->setSpacing(10);
+        outer->setContentsMargins(16, 14, 16, 12);
+        outer->setSpacing(10);
+        // 分頁上方的固定區：切換分頁時一直可見，須能放進 420 px 的最小寬度。
+        auto *header = new QVBoxLayout;
+        header->setSpacing(6);
+        outer->addLayout(header);
+        auto *titleRow = new QHBoxLayout;
+        header->addLayout(titleRow);
 
         auto *title = new QLabel(QStringLiteral("即時網路速度"));
         title->setStyleSheet(QStringLiteral("font-size:22px;font-weight:700;"));
-        layout->addWidget(title);
+        titleRow->addWidget(title, 1);
+        aboutButton = new QPushButton(QStringLiteral("關於／授權"));
+        aboutButton->setObjectName(QStringLiteral("aboutButton"));
+        aboutButton->setCursor(Qt::PointingHandCursor);
+        aboutButton->setStyleSheet(QStringLiteral(
+            "QPushButton { color:#0878e8; background:transparent; border:0; padding:2px 4px; }"
+            "QPushButton:hover { text-decoration:underline; }"));
+        titleRow->addWidget(aboutButton, 0, Qt::AlignTop);
+        connect(aboutButton, &QPushButton::clicked, this, [this] { showAbout(); });
         auto *subtitle = new QLabel(QStringLiteral("監看這台電腦網路卡目前的傳輸速度"));
         subtitle->setStyleSheet(QStringLiteral("color:#617089;"));
-        layout->addWidget(subtitle);
+        header->addWidget(subtitle);
 
         // QComboBox 只自訂外框時，系統樣式畫的箭頭區塊會多出深色邊框；
-        // 依 Qt 文件，下拉按鈕與箭頭也要一併自訂。
+        // 依 Qt 文件，下拉按鈕與箭頭也要一併自訂。文字區會自動扣除 drop-down 寬度，右內距不必再預留。
         const QString comboStyle = QStringLiteral(
-            "QComboBox { background:white; padding:5px 30px 5px 10px; border:1px solid #dce4ef; }"
+            "QComboBox { background:white; padding:5px 4px 5px 10px; border:1px solid #dce4ef; }"
             "QComboBox:hover, QComboBox:focus, QComboBox:on { border-color:#9fb3cc; }"
             "QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:center right;"
             " width:26px; border:0; background:transparent; }"
@@ -422,7 +482,7 @@ public:
         adapterSelector->setObjectName(QStringLiteral("adapterSelector"));
         adapterSelector->setAccessibleName(QStringLiteral("網卡"));
         adapterSelector->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        adapterSelector->setMinimumContentsLength(24);
+        adapterSelector->setMinimumContentsLength(6);
         adapterSelector->setStyleSheet(comboStyle);
         adapterLabel->setBuddy(adapterSelector);
         savedAdapter = settings.value(QStringLiteral("display/adapter"), physicalKey).toString();
@@ -435,30 +495,62 @@ public:
             unitSelector->addItem(QLatin1String(unitKeys[i]), QLatin1String(unitKeys[i]));
         unitSelector->setAccessibleName(QStringLiteral("顯示單位"));
         unitLabel->setBuddy(unitSelector);
-        unitSelector->setMinimumWidth(110);
         unitSelector->setStyleSheet(comboStyle);
         unitSelector->setCurrentIndex(unitIndexFromSetting(settings.value(QStringLiteral("display/unit"))));
 
         optionRow->addWidget(adapterLabel);
         optionRow->addWidget(adapterSelector, 1);
-        optionRow->addSpacing(16);
         optionRow->addWidget(unitLabel);
         optionRow->addWidget(unitSelector);
         auto *infoButton = new QPushButton(QStringLiteral("網卡資訊"));
         infoButton->setObjectName(QStringLiteral("adapterInfoButton"));
         optionRow->addWidget(infoButton);
         connect(infoButton, &QPushButton::clicked, this, [this] { showAdapterInfo(); });
-        layout->addLayout(optionRow);
+        header->addLayout(optionRow);
+
+        tabs = new QTabWidget;
+        tabs->setObjectName(QStringLiteral("mainTabs"));
+        tabs->setDocumentMode(false);
+        // 視窗的 "QWidget { background:#f3f6fb }" 會套到所有子元件，分頁內的底色要另外指定為白色。
+        tabs->setStyleSheet(QStringLiteral(
+            "QTabWidget::pane { background:white; border:1px solid #dce4ef; top:-1px; }"
+            "QTabBar::tab { background:#f3f6fb; color:#617089; padding:7px 16px 5px 16px;"
+            " border:1px solid transparent; border-bottom:2px solid transparent; }"
+            "QTabBar::tab:hover { color:#172033; }"
+            "QTabBar::tab:selected { background:white; color:#0878e8;"
+            " border-color:#dce4ef; border-bottom-color:#0878e8; }"
+            "#tabPage, #tabPage QLabel, #tabPage QCheckBox, #tabPage QGroupBox { background:white; }"
+            "#tabPage QGroupBox { border:1px solid #dce4ef; margin-top:9px; padding-top:8px; }"
+            "#tabPage QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; color:#617089; }"));
+        outer->addWidget(tabs, 1);
+        // 每頁各有捲動區，視窗縮到最小時內容仍可到達。
+        const auto addPage = [this](const QString &caption, const QString &scrollName) {
+            auto *scroll = new QScrollArea;
+            scroll->setObjectName(scrollName);
+            scroll->setWidgetResizable(true);
+            scroll->setFrameShape(QFrame::NoFrame);
+            auto *page = new QWidget;
+            page->setObjectName(QStringLiteral("tabPage"));
+            auto *pageLayout = new QVBoxLayout(page);
+            pageLayout->setContentsMargins(16, 14, 16, 14);
+            pageLayout->setSpacing(10);
+            scroll->setWidget(page);
+            tabs->addTab(scroll, caption);
+            return pageLayout;
+        };
+        auto *live = addPage(QStringLiteral("即時網速"), QStringLiteral("contentScroll"));
+        auto *traffic = addPage(QStringLiteral("流量統計"), QStringLiteral("trafficScroll"));
+        auto *options = addPage(QStringLiteral("設定"), QStringLiteral("settingsScroll"));
 
         auto *cards = new QHBoxLayout;
         cards->setSpacing(14);
-        downloadValue = addCard(cards, QStringLiteral("↓ 下載速度"), QStringLiteral("#0878e8"));
-        uploadValue = addCard(cards, QStringLiteral("↑ 上傳速度"), QStringLiteral("#13a878"));
-        layout->addLayout(cards);
+        downloadValue = addCard(cards, QStringLiteral("↓ 下載速度"), QLatin1String(downloadColor));
+        uploadValue = addCard(cards, QStringLiteral("↑ 上傳速度"), QLatin1String(uploadColor));
+        live->addLayout(cards);
 
         status = new QLabel(QStringLiteral("正在讀取網卡資料…"));
         status->setStyleSheet(QStringLiteral("color:#617089;"));
-        layout->addWidget(status);
+        live->addWidget(status);
 
         auto *chartBox = new QWidget;
         chartBox->setStyleSheet(QStringLiteral("background:white;border:1px solid #dce4ef;"));
@@ -480,22 +572,26 @@ public:
         chartLayout->addLayout(chartHeader);
         chart = new SpeedChart;
         chartLayout->addWidget(chart);
-        layout->addWidget(chartBox, 1);
+        live->addWidget(chartBox, 1);
 
         auto *bottomRow = new QHBoxLayout;
         note = new QLabel;
         note->setStyleSheet(QStringLiteral("color:#617089;"));
         note->setWordWrap(true);
         bottomRow->addWidget(note, 1);
-        aboutButton = new QPushButton(QStringLiteral("關於／授權"));
-        aboutButton->setObjectName(QStringLiteral("aboutButton"));
-        aboutButton->setCursor(Qt::PointingHandCursor);
-        aboutButton->setStyleSheet(QStringLiteral(
-            "QPushButton { color:#0878e8; background:transparent; border:0; padding:2px 4px; }"
-            "QPushButton:hover { text-decoration:underline; }"));
-        bottomRow->addWidget(aboutButton, 0, Qt::AlignRight | Qt::AlignTop);
-        layout->addLayout(bottomRow);
-        connect(aboutButton, &QPushButton::clicked, this, [this] { showAbout(); });
+        // 歷史日期警告附加在 note，處理按鈕放在旁邊。
+        confirmHistoryDate=new QPushButton(QStringLiteral("確認歷史日期…")); confirmHistoryDate->setObjectName("confirmHistoryDate");
+        bottomRow->addWidget(confirmHistoryDate, 0, Qt::AlignTop);
+        connect(confirmHistoryDate,&QPushButton::clicked,this,[this] {
+            const QDate date=QDate::currentDate();
+            QMessageBox confirm(QMessageBox::Warning,QStringLiteral("確認歷史日期"),
+                QStringLiteral("確認系統日期 %1 正確？將先保留完整歷史快照，再重新設定日期基準。超過 365 天及未來日期的紀錄只保留在快照中。即時統計與 CSV 不受影響。").arg(date.toString(Qt::ISODate)),QMessageBox::Yes|QMessageBox::Cancel,this);
+            confirm.setDefaultButton(QMessageBox::Cancel); confirm.setEscapeButton(QMessageBox::Cancel);
+            if(confirm.exec()!=QMessageBox::Yes) return;
+            QString error; if(!historyStore.confirmDate(date,error)) QMessageBox::warning(this,QStringLiteral("日期確認失敗"),error);
+            refreshDisplay(); updateHistoryPlot();
+        });
+        live->addLayout(bottomRow);
 
         connect(unitSelector, &QComboBox::currentIndexChanged, this, [this](int index) {
             if (index < 0) return;
@@ -514,41 +610,93 @@ public:
             savedAdapter = requested;
             savePreference(QStringLiteral("display/adapter"), savedAdapter);
             // 換網卡後舊的歷史屬於另一張網卡，清空重新累積
+            { const QSignalBlocker blocker(historyScope); historyScope->setCurrentIndex(0); }
             clearStatistics();
+            updateHistoryPlot();
             updateStatus();
         });
 
-        auto *controls = new QHBoxLayout;
+        auto *windowGroup = new QGroupBox(QStringLiteral("視窗"));
+        auto *windowLayout = new QVBoxLayout(windowGroup);
+        auto *miniRow = new QHBoxLayout;
         auto *miniButton = new QPushButton(QStringLiteral("迷你視窗"));
         topmost = new QCheckBox(QStringLiteral("視窗置頂"));
         closeToTray = new QCheckBox(QStringLiteral("關閉時縮至系統匣"));
         topmost->setChecked(settings.value("display/topmost", false).toBool());
         closeToTray->setChecked(settings.value("display/closeToTray", false).toBool());
-        controls->addWidget(miniButton);
-        controls->addWidget(topmost);
-        controls->addWidget(closeToTray);
-        layout->addLayout(controls);
-        auto *extras=new QHBoxLayout;
-        auto *historyButton=new QPushButton(QStringLiteral("歷史流量…")); historyButton->setObjectName("historyButton");
         auto *miniOptions=new QPushButton(QStringLiteral("迷你設定…")); miniOptions->setObjectName("miniOptions");
-        auto *clearHistory=new QPushButton(QStringLiteral("清除歷史流量…")); clearHistory->setObjectName("clearHistoryButton");
-        clearHistory->setShortcut(QKeySequence(Qt::Key_F10));
-        connect(clearHistory,&QPushButton::clicked,this,[this]{ showClearHistory(this); });
-        extras->addWidget(historyButton); extras->addWidget(clearHistory); extras->addWidget(miniOptions); extras->addStretch(); layout->addLayout(extras);
-        confirmHistoryDate=new QPushButton(QStringLiteral("確認歷史日期…")); confirmHistoryDate->setObjectName("confirmHistoryDate");
-        layout->addWidget(confirmHistoryDate);
-        connect(confirmHistoryDate,&QPushButton::clicked,this,[this] {
-            const QDate date=QDate::currentDate();
-            QMessageBox confirm(QMessageBox::Warning,QStringLiteral("確認歷史日期"),
-                QStringLiteral("確認系統日期 %1 正確？將先保留完整歷史快照，再重新設定日期基準。超過 365 天及未來日期的紀錄只保留在快照中。即時統計與 CSV 不受影響。").arg(date.toString(Qt::ISODate)),QMessageBox::Yes|QMessageBox::Cancel,this);
-            confirm.setDefaultButton(QMessageBox::Cancel); confirm.setEscapeButton(QMessageBox::Cancel);
-            if(confirm.exec()!=QMessageBox::Yes) return;
-            QString error; if(!historyStore.confirmDate(date,error)) QMessageBox::warning(this,QStringLiteral("日期確認失敗"),error);
-            refreshDisplay();
+        miniRow->addWidget(miniButton);
+        miniRow->addWidget(miniOptions);
+        miniRow->addStretch();
+        windowLayout->addLayout(miniRow);
+        windowLayout->addWidget(topmost);
+        windowLayout->addWidget(closeToTray);
+        options->addWidget(windowGroup);
+
+        auto *trafficCards = new QHBoxLayout;
+        trafficCards->setSpacing(14);
+        todayCard = addTrafficCard(trafficCards, QStringLiteral("今日"));
+        monthCard = addTrafficCard(trafficCards, QStringLiteral("本月"));
+        sessionCard = addTrafficCard(trafficCards, QStringLiteral("本次累積"));
+        traffic->addLayout(trafficCards);
+
+        auto *historyBox = new QWidget;
+        historyBox->setStyleSheet(QStringLiteral("background:white;border:1px solid #dce4ef;"));
+        auto *historyLayout = new QVBoxLayout(historyBox);
+        historyLayout->setContentsMargins(14, 10, 14, 12);
+        auto *historyHeader = new QHBoxLayout;
+        historyDays = new QComboBox;
+        historyDays->setObjectName(QStringLiteral("historyDays"));
+        historyDays->setAccessibleName(QStringLiteral("每日流量圖天數"));
+        historyDays->setStyleSheet(comboStyle);
+        historyDays->addItem(QStringLiteral("最近 7 天"), 7);
+        historyDays->addItem(QStringLiteral("最近 30 天"), 30);
+        historyDays->setCurrentIndex(settings.value(QStringLiteral("traffic/days"), 7).toInt() == 30 ? 1 : 0);
+        auto *historyTitle = new QLabel(QStringLiteral("每日流量"));
+        historyTitle->setStyleSheet(QStringLiteral("font-weight:600;border:0;"));
+        historyScope = new QComboBox;
+        historyScope->setObjectName(QStringLiteral("historyScope"));
+        historyScope->setAccessibleName(QStringLiteral("每日流量監控範圍"));
+        historyScope->setStyleSheet(comboStyle);
+        historyScope->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        historyScope->setMinimumContentsLength(12);
+        historyScope->addItem(QStringLiteral("跟隨上方網卡"), QString());
+        auto *historyLegend = new QLabel(QStringLiteral("藍色：下載　 綠色：上傳"));
+        historyLegend->setStyleSheet(QStringLiteral("color:#617089;border:0;"));
+        historyHeader->addWidget(historyDays);
+        historyHeader->addWidget(historyTitle);
+        historyHeader->addWidget(historyScope);
+        historyHeader->addStretch();
+        historyHeader->addWidget(historyLegend);
+        historyLayout->addLayout(historyHeader);
+        historyPlot = new HistoryChart(&historyStore);
+        historyPlot->setObjectName(QStringLiteral("historyPlot"));
+        historyLayout->addWidget(historyPlot, 1);
+        traffic->addWidget(historyBox, 1);
+        connect(historyDays, &QComboBox::currentIndexChanged, this, [this] {
+            savePreference(QStringLiteral("traffic/days"), historyDays->currentData());
+            updateHistoryPlot();
         });
-        connect(historyButton,&QPushButton::clicked,this,[this]{ showHistory(); });
+        connect(historyScope, &QComboBox::currentIndexChanged, this, [this] { updateHistoryPlot(); });
+
+        auto *historyNote = new QLabel(QStringLiteral("僅統計有效監控期間，最多保留 365 天；各範圍分開統計，全部介面可能重複計算。無紀錄的日期顯示空白。"));
+        historyNote->setStyleSheet(QStringLiteral("color:#617089;"));
+        historyNote->setWordWrap(true);
+        traffic->addWidget(historyNote);
+        auto *historyRow=new QHBoxLayout;
+        auto *historyExport=new QPushButton(QStringLiteral("匯出每日流量 CSV…")); historyExport->setObjectName("historyExport");
+        auto *exportMenu=new QMenu(historyExport);
+        for(const auto &[caption,count]:{std::pair<QString,int>{QStringLiteral("最近 7 天"),7},{QStringLiteral("最近 30 天"),30},{QStringLiteral("全部保留歷史"),0}})
+            exportMenu->addAction(caption,this,[this,count] { exportDailyTraffic(count); });
+        historyExport->setMenu(exportMenu);
+        auto *clearHistory=new QPushButton(QStringLiteral("清除歷史流量…")); clearHistory->setObjectName("clearHistoryButton");
+        // 按鈕所在分頁隱藏時，按鈕自己的快捷鍵會失效；改掛在視窗上，任何分頁都能用 F10。
+        connect(new QShortcut(QKeySequence(Qt::Key_F10),this),&QShortcut::activated,clearHistory,&QPushButton::click);
+        connect(clearHistory,&QPushButton::clicked,this,[this]{ showClearHistory(this); });
+        historyRow->addWidget(historyExport); historyRow->addWidget(clearHistory); historyRow->addStretch(); traffic->addLayout(historyRow);
         connect(miniOptions,&QPushButton::clicked,this,[this]{ showMiniOptions(); });
-        auto *preferences=new QHBoxLayout;
+        auto *startupGroup=new QGroupBox(QStringLiteral("啟動與通知"));
+        auto *preferences=new QVBoxLayout(startupGroup);
         startup=new QCheckBox(QStringLiteral("登入時啟動（縮至系統匣）")); startup->setObjectName("startup");
         auto registry=startupSettings(); const QString registered=registry.value("RealtimeNetworkSpeed").toString();
         startup->setChecked(!registered.isEmpty());
@@ -556,27 +704,26 @@ public:
         preferences->addWidget(startup);
         if(!registered.isEmpty() && registered!=startupCommand(QCoreApplication::applicationFilePath())) {
             auto *moved=new QLabel(QStringLiteral("登入啟動指向其他位置；取消後重新勾選可更新為目前程式。"));
-            moved->setWordWrap(true); layout->addWidget(moved);
+            moved->setWordWrap(true); preferences->addWidget(moved);
         }
         notifications=new QCheckBox(QStringLiteral("網卡狀態通知")); notifications->setObjectName("notifications");
-        notifications->setChecked(settings.value("notifications/enabled",false).toBool()); preferences->addWidget(notifications); preferences->addStretch(); layout->addLayout(preferences);
+        notifications->setChecked(settings.value("notifications/enabled",false).toBool()); preferences->addWidget(notifications);
+        options->addWidget(startupGroup); options->addStretch();
         connect(notifications,&QCheckBox::toggled,this,[this](bool on){ notificationState.reset(); savePreference("notifications/enabled",on); });
         connect(startup,&QCheckBox::toggled,this,[this](bool on){ auto registry=startupSettings(); QString error;
             if(!setStartup(registry,on,QCoreApplication::applicationFilePath(),error)) { QSignalBlocker block(startup); startup->setChecked(!on); QMessageBox::warning(this,QStringLiteral("登入啟動"),error); }
             else startup->setToolTip(on?startupCommand(QCoreApplication::applicationFilePath()):QStringLiteral("已關閉"));
         });
-        historySummary=new QLabel; historySummary->setWordWrap(true); layout->addWidget(historySummary);
-        totalsLabel = new QLabel;
-        totalsLabel->setWordWrap(true);
-        layout->addWidget(totalsLabel);
-        statsLabel = new QLabel;
+        statsLabel = new ArrowLabel;
         statsLabel->setWordWrap(true);
-        layout->addWidget(statsLabel);
+        traffic->addWidget(statsLabel);
         retentionLabel = new QLabel;
         retentionLabel->setWordWrap(true);
-        layout->addWidget(retentionLabel);
+        traffic->addWidget(retentionLabel);
+
+        tabs->setCurrentIndex(std::clamp(settings.value(QStringLiteral("window/tab"), 0).toInt(), 0, tabs->count() - 1));
+        connect(tabs, &QTabWidget::currentChanged, this, [this](int index) { savePreference(QStringLiteral("window/tab"), index); });
         auto *actions = new QHBoxLayout;
-        actions->setContentsMargins(16, 0, 16, 0);
         pauseButton = new QPushButton(QStringLiteral("暫停監控"));
         pauseButton->setObjectName(QStringLiteral("pauseButton"));
         auto *reset = new QPushButton(QStringLiteral("清空本次統計"));
@@ -600,7 +747,7 @@ public:
         mini->setWindowTitle(QStringLiteral("即時網速"));
         mini->setWindowIcon(windowIcon());
         auto *miniLayout = new QVBoxLayout(mini);
-        miniValue = new QLabel;
+        miniValue = new ArrowLabel;
         miniValue->setMinimumWidth(240);
         miniLayout->addWidget(miniValue);
         auto *restore = new QPushButton(QStringLiteral("還原主視窗"));
@@ -630,6 +777,7 @@ public:
         connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { saveWindows(); saveHistory(); });
         connect(&retentionTimer, &QTimer::timeout, this, [this] {
             pruneRecords(std::chrono::steady_clock::now()); historyStore.prune(QDate::currentDate()); saveHistory(); refreshDisplay();
+            updateHistoryPlot();
         });
         retentionTimer.start(60000);
         refreshDisplay();
@@ -709,6 +857,24 @@ private:
         box->addWidget(value);
         layout->addWidget(card, 1);
         return value;
+    }
+
+    struct TrafficCard { QLabel *total = nullptr, *detail = nullptr; };
+    TrafficCard addTrafficCard(QHBoxLayout *layout, const QString &caption) {
+        TrafficCard card;
+        card.total = addCard(layout, caption, QStringLiteral("#172033"));
+        card.total->setStyleSheet(QStringLiteral("font-size:16pt;font-weight:700;border:0;"));
+        card.detail = new ArrowLabel;
+        card.detail->setStyleSheet(QStringLiteral("color:#617089;border:0;"));
+        card.detail->setWordWrap(true);
+        auto *box = static_cast<QVBoxLayout *>(card.total->parentWidget()->layout());
+        box->addWidget(card.detail);
+        box->addStretch();
+        return card;
+    }
+    static void setTrafficCard(const TrafficCard &card, double down, double up, const QString &suffix = {}) {
+        card.total->setText(formatTraffic(down + up));
+        setArrowText(card.detail, QStringLiteral("↓ %1　↑ %2").arg(formatTraffic(down), formatTraffic(up)) + suffix);
     }
 
     static QString licensesPath() {
@@ -890,18 +1056,18 @@ private:
             QString text=QStringLiteral("↓ %1\n↑ %2").arg(downloadValue->text(),uploadValue->text());
             if(miniShowAdapter) text+="\n"+adapterSelector->currentText();
             if(miniShowTotals) text+=QStringLiteral("\n本次 ↓ %1 MB / ↑ %2 MB").arg(double(session.down)/1e6,0,'f',2).arg(double(session.up)/1e6,0,'f',2);
-            miniValue->setText(text);
+            setArrowText(miniValue, text);
         }
         refreshHistorySummary();
-        if (totalsLabel) totalsLabel->setText(QStringLiteral("本次累積：下載 %1 MB　上傳 %2 MB　合計 %3 MB（切換網卡範圍歸零）")
-            .arg(double(session.down)/1e6, 0, 'f', 3).arg(double(session.up)/1e6, 0, 'f', 3)
-            .arg((double(session.down)+double(session.up))/1e6, 0, 'f', 3));
-        if (statsLabel) statsLabel->setText(QStringLiteral("平均：↓ %1　↑ %2\n峰值：↓ %3　↑ %4　｜有效取樣 %5 秒")
+        const QString stats = QStringLiteral("平均：↓ %1　↑ %2\n峰值：↓ %3　↑ %4　｜有效取樣 %5 秒")
             .arg(formatSpeed(session.averageDown(), display), formatSpeed(session.averageUp(), display),
                  formatSpeed(session.peakDown, display), formatSpeed(session.peakUp, display))
-            .arg(session.seconds, 0, 'f', 1));
-        const QString tooltip = QStringLiteral("%1\n%2\n%3")
-            .arg(status->text(), totalsLabel->text(), statsLabel->text());
+            .arg(session.seconds, 0, 'f', 1);
+        setArrowText(statsLabel, stats);
+        const QString totals = QStringLiteral("本次累積：下載 %1 MB　上傳 %2 MB　合計 %3 MB（切換網卡範圍歸零）")
+            .arg(double(session.down)/1e6, 0, 'f', 3).arg(double(session.up)/1e6, 0, 'f', 3)
+            .arg((double(session.down)+double(session.up))/1e6, 0, 'f', 3);
+        const QString tooltip = QStringLiteral("%1\n%2\n%3").arg(status->text(), totals, stats);
         downloadValue->setToolTip(tooltip);
         uploadValue->setToolTip(tooltip);
         miniValue->setToolTip(tooltip);
@@ -1058,6 +1224,7 @@ private:
             event->accept(); qApp->quit();
         }
     }
+    QTabWidget *tabs=nullptr;
     QPushButton *confirmHistoryDate=nullptr;
     history::Store historyStore;
     QString historySaveError;
@@ -1072,18 +1239,48 @@ private:
         tray->showMessage(QStringLiteral("歷史流量記錄受阻"),reason,QSystemTrayIcon::Warning,6000);
         return true;
     }
-    QLabel *historySummary=nullptr;
+    TrafficCard todayCard, monthCard, sessionCard;
+    HistoryChart *historyPlot=nullptr;
+    QComboBox *historyDays=nullptr,*historyScope=nullptr;
+    QDate plottedDate;
     QCheckBox *startup=nullptr,*notifications=nullptr;
     history::Notifications notificationState;
     QDateTime previousWall;
-    void saveHistory() { QString error; if(!historyStore.save(error)) historySaveError=error; else historySaveError.clear(); }
+    void saveHistory() { QString error; if(!historyStore.save(error)) historySaveError=error; else historySaveError.clear(); updateHistoryPlot(); }
     void refreshHistorySummary() {
-        if(!historySummary) return;
         const QDate now=QDate::currentDate(); const auto scope=adapterSelector->currentData().toString();
         const auto today=historyStore.totals(scope,now,now), month=historyStore.totals(scope,QDate(now.year(),now.month(),1),now);
-        historySummary->setText(QStringLiteral("有效監控流量｜%1\n今日 ↓ %2 MB　↑ %3 MB　合計 %4 MB\n本月 ↓ %5 MB　↑ %6 MB　合計 %7 MB")
-            .arg(adapterSelector->currentText()).arg(double(today.down)/1e6,0,'f',3).arg(double(today.up)/1e6,0,'f',3).arg((double(today.down)+today.up)/1e6,0,'f',3)
-            .arg(double(month.down)/1e6,0,'f',3).arg(double(month.up)/1e6,0,'f',3).arg((double(month.down)+month.up)/1e6,0,'f',3));
+        setTrafficCard(todayCard,double(today.down),double(today.up));
+        setTrafficCard(monthCard,double(month.down),double(month.up));
+        setTrafficCard(sessionCard,double(session.down),double(session.up),QStringLiteral("\n切換網卡範圍歸零"));
+        // 跨日，或啟動時網卡清單載入後範圍才確定。
+        if(plottedDate!=now || (historyScope->currentIndex()<=0 && historyPlot->scope!=scope)) updateHistoryPlot();
+    }
+    // 圖表不隨每次取樣重繪；只在範圍、歷史資料或日期改變，以及每分鐘的 retentionTimer 觸發時更新。
+    void updateHistoryPlot() {
+        if(!historyPlot) return;
+        const QString current=adapterSelector->currentData().toString();
+        QMap<QString,QString> scopes;
+        for(const auto &d:historyStore.days) if(d.scope!=current) scopes[d.scope]=d.name+" ["+d.scope+"]";
+        QMap<QString,QString> shown;
+        for(int i=1;i<historyScope->count();++i) shown[historyScope->itemData(i).toString()]=historyScope->itemText(i);
+        if(scopes!=shown) {
+            const QSignalBlocker blocker(historyScope);
+            const QString selected=historyScope->currentData().toString();
+            while(historyScope->count()>1) historyScope->removeItem(1);
+            for(auto it=scopes.cbegin();it!=scopes.cend();++it) historyScope->addItem(it.value(),it.key());
+            historyScope->setCurrentIndex(std::max(0,historyScope->findData(selected)));
+        }
+        historyPlot->scope=historyScope->currentIndex()>0?historyScope->currentData().toString():current;
+        historyPlot->count=historyDays->currentData().toInt();
+        plottedDate=QDate::currentDate();
+        historyPlot->update();
+    }
+    void exportDailyTraffic(int count) {
+        const QString scope=historyPlot->scope; // 對話方塊開啟期間範圍可能改變，先固定
+        const QString path=QFileDialog::getSaveFileName(this,QStringLiteral("匯出歷史統計"),QStringLiteral("每日流量.csv"),QStringLiteral("CSV (*.csv)")); if(path.isEmpty()) return;
+        QString error; if(!history::Store::atomic(path,historyStore.csvData(scope,count),error)) QMessageBox::warning(this,QStringLiteral("匯出失敗"),error);
+        else QMessageBox::information(this,QStringLiteral("匯出完成"),path);
     }
     void observeState(int state) {
         if(!notifications || !notifications->isChecked()) return;
@@ -1176,35 +1373,11 @@ private:
             int removed=0; QString error,notice;
             if(!historyStore.erase(selected,removed,error,notice)) { QMessageBox::warning(&dialog,QStringLiteral("清除失敗"),QStringLiteral("未清除歷史；主檔與記憶體資料保持原狀。\n%1").arg(error)); update(); return; }
             historySaveError.clear(); refreshDisplay();
-            for(auto *widget:findChildren<QWidget *>()) if(auto *plot=dynamic_cast<HistoryChart *>(widget)) plot->update();
+            updateHistoryPlot();
             update();
             QMessageBox::information(&dialog,QStringLiteral("清除完成"),QStringLiteral("已清除 %1 筆每日紀錄。新的有效取樣會繼續累積歷史。").arg(removed)+(notice.isEmpty()?QString():"\n"+notice));
         });
         dialog.exec();
-    }
-    void showHistory() {
-        QDialog dialog(this); dialog.setWindowTitle(QStringLiteral("歷史流量")); dialog.resize(760,480);
-        auto *layout=new QVBoxLayout(&dialog); auto *explanation=new QLabel(QStringLiteral("僅統計有效監控期間；最多保留 365 天。範圍各自獨立，全部介面可能重複計算。")); explanation->setWordWrap(true); layout->addWidget(explanation);
-        auto *scope=new QComboBox; scope->setAccessibleName(QStringLiteral("歷史監控範圍")); QMap<QString,QString> scopes;
-        for(const auto &d:historyStore.days) scopes[d.scope]=d.name;
-        scopes[adapterSelector->currentData().toString()]=adapterSelector->currentText();
-        for(auto it=scopes.begin();it!=scopes.end();++it) scope->addItem(it.value()+" ["+it.key()+"]",it.key());
-        scope->setCurrentIndex(scope->findData(adapterSelector->currentData())); layout->addWidget(scope);
-        auto *range=new QComboBox; range->setAccessibleName(QStringLiteral("歷史日期範圍")); range->addItem(QStringLiteral("最近 7 天"),7); range->addItem(QStringLiteral("最近 30 天"),30); range->addItem(QStringLiteral("全部保留歷史（圖表顯示最近 30 天）"),0); layout->addWidget(range);
-        auto *legend=new QLabel(QStringLiteral("藍色：下載　綠色：上傳；無紀錄日期顯示空白。")); layout->addWidget(legend);
-        auto *plot=new HistoryChart(&historyStore); plot->setObjectName("historyPlot"); layout->addWidget(plot,1);
-        auto update=[plot,scope,range] { plot->scope=scope->currentData().toString(); plot->count=range->currentData().toInt()==7?7:30; plot->update(); };
-        connect(scope,&QComboBox::currentIndexChanged,&dialog,update); connect(range,&QComboBox::currentIndexChanged,&dialog,update); update();
-        connect(&retentionTimer,&QTimer::timeout,&dialog,update);
-        auto *buttons=new QHBoxLayout; auto *exportHistory=new QPushButton(QStringLiteral("匯出所選範圍 CSV…")); buttons->addWidget(exportHistory); auto *clearHistory=new QPushButton(QStringLiteral("清除歷史流量…")); clearHistory->setObjectName("historyClearButton"); buttons->addWidget(clearHistory);
-        connect(clearHistory,&QPushButton::clicked,&dialog,[this,&dialog,update]{ showClearHistory(&dialog); update(); }); buttons->addStretch(); auto *close=new QPushButton(QStringLiteral("關閉")); buttons->addWidget(close); layout->addLayout(buttons);
-        connect(close,&QPushButton::clicked,&dialog,&QDialog::accept);
-        connect(exportHistory,&QPushButton::clicked,&dialog,[this,&dialog,scope,range] {
-            const QString key=scope->currentData().toString(); const int count=range->currentData().toInt();
-            const QString path=QFileDialog::getSaveFileName(&dialog,QStringLiteral("匯出歷史統計"),QStringLiteral("每日流量.csv"),QStringLiteral("CSV (*.csv)")); if(path.isEmpty())return;
-            QString error; if(!history::Store::atomic(path,historyStore.csvData(key,count),error)) QMessageBox::warning(&dialog,QStringLiteral("匯出失敗"),error);
-            else QMessageBox::information(&dialog,QStringLiteral("匯出完成"),path);
-        }); dialog.exec();
     }
     bool paused = false;
     std::deque<CsvRecord> records;
@@ -1218,7 +1391,6 @@ private:
     traffic::Session session;
     QWidget *mini = nullptr;
     QLabel *miniValue = nullptr;
-    QLabel *totalsLabel = nullptr;
     QCheckBox *topmost = nullptr;
     QCheckBox *closeToTray = nullptr;
     QSystemTrayIcon *tray = nullptr;

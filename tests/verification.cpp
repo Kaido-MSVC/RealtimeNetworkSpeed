@@ -433,7 +433,7 @@ struct Verification {
             check(w.historyStore.encode()==oldJson && bytes(uiPath)==oldDisk,"F10 UI persistence failure leaves original data");
             exercise(true,false,false);
             check(w.historyStore.matching({"physical",today,today})==0 && w.historyStore.days.size()==2,"F10 UI selected date and scope deleted only matching row");
-            check(w.historySummary->text().contains(QStringLiteral("今日 ↓ 0.000 MB")) && w.historySummary->text().contains(QStringLiteral("本月 ↓ 0.000 MB")),"F10 today and month summary refresh immediately");
+            check(w.todayCard.total->text()=="0.000 MB" && w.monthCard.total->text()=="0.000 MB","F10 today and month summary refresh immediately");
             check(w.session.down==session.down && w.session.up==session.up && w.session.seconds==session.seconds
                   && w.chart->downloads==chart && w.records.size()==records && w.previousTime==previous && w.hasPrevious==baseline
                   && !w.paused && !w.timer.isActive(),"F10 clear leaves session realtime chart CSV sampling baseline and pause state intact");
@@ -456,22 +456,14 @@ struct Verification {
             w.timer.start(500);
             int route=0; QTimer driver; driver.setInterval(20);
             QTimer watchdog; watchdog.setSingleShot(true);
-            QObject::connect(&watchdog,&QTimer::timeout,&w,[&] { check(false,"F10 history route timeout"); driver.stop(); for(auto *widget:QApplication::topLevelWidgets()) if(auto *d=qobject_cast<QDialog *>(widget)) d->reject(); });
+            QObject::connect(&watchdog,&QTimer::timeout,&w,[&] { check(false,"F10 traffic tab route timeout"); driver.stop(); for(auto *widget:QApplication::topLevelWidgets()) if(auto *d=qobject_cast<QDialog *>(widget)) d->reject(); });
             QObject::connect(&driver,&QTimer::timeout,&w,[&] {
-                auto *modal=QApplication::activeModalWidget(); if(!modal) return;
+                auto *modal=QApplication::activeModalWidget(); if(!modal || modal->objectName()!="clearHistoryDialog") return;
                 check(w.timer.isActive() && !w.paused,"F10 dialogs keep real monitoring timer running");
-                if(route==0) {
-                    auto *clear=modal->findChild<QPushButton *>("historyClearButton"); if(!clear) return;
-                    route=1; QTimer::singleShot(0,clear,&QPushButton::click);
-                } else if(route==1 && modal->objectName()=="clearHistoryDialog") {
-                    route=2; QTest::keyClick(modal,Qt::Key_Escape);
-                } else if(route==2) {
-                    check(modal->findChild<QWidget *>("historyPlot")!=nullptr,"F10 history chart remains open after cancelling clear");
-                    route=3; driver.stop(); qobject_cast<QDialog *>(modal)->accept();
-                }
+                route=1; driver.stop(); QTest::keyClick(modal,Qt::Key_Escape);
             });
-            watchdog.start(10000); driver.start(); w.showHistory(); driver.stop(); watchdog.stop(); w.timer.stop();
-            check(route==3,"F10 history-window clear entry and Escape cancellation");
+            watchdog.start(10000); driver.start(); button->click(); driver.stop(); watchdog.stop(); w.timer.stop();
+            check(route==1 && w.historyStore.matching({"physical",today,today})==1,"F10 Escape cancels clearing from the traffic tab");
         }
         history::Store afterExit(uiPath); afterExit.load(today);
         check(afterExit.days.size()==1 && afterExit.totals("physical",today,today).down==8,"F10 normal window destruction saves only post-clear new data");
@@ -600,13 +592,132 @@ struct Verification {
         if(!captures.isEmpty()) {
             w.findChild<QComboBox *>("chartInterval")->setCurrentIndex(2);
             w.resize(850,760); SpeedWindow::ensureVisible(&w); w.show(); w.mini->show(); QTest::qWait(80);
-            auto *scroll=w.findChild<QScrollArea *>("contentScroll"); scroll->verticalScrollBar()->setValue(0); QTest::qWait(30);
-            w.grab().save(captures+"/v130-main.png"); w.mini->grab().save(captures+"/v130-mini.png");
-            scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum()); QTest::qWait(30); w.grab().save(captures+"/v130-main-bottom.png");
-            QTimer::singleShot(100,&w,[&]{ if(auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget())) { dialog->grab().save(captures+"/v130-history.png"); dialog->accept(); } }); w.showHistory();
+            const char *const names[]={"live","traffic","settings"};
+            for(int tab=0;tab<w.tabs->count();++tab) {
+                w.tabs->setCurrentIndex(tab); QTest::qWait(30);
+                w.grab().save(captures+QString("/v130-main-%1.png").arg(names[tab]));
+            }
+            w.tabs->setCurrentIndex(0); w.mini->grab().save(captures+"/v130-mini.png");
             QTimer::singleShot(100,&w,[&]{ if(auto *dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget())) { dialog->grab().save(captures+"/v130-mini-options.png"); dialog->accept(); } }); w.showMiniOptions();
         }
         w.mini->hide(); w.chart->setWindowSeconds(60);
+    }
+
+    static void verifyTabs(SpeedWindow &w, const QString &captureDir) {
+        w.resize(850, 760); SpeedWindow::ensureVisible(&w); w.show();
+        check(w.tabs->count() == 3, "three main tabs");
+        const auto onTab = [&](QWidget *widget, int tab) { return widget && w.tabs->widget(tab)->isAncestorOf(widget); };
+        check(onTab(w.downloadValue, 0) && onTab(w.chart, 0) && onTab(w.note, 0) && onTab(w.confirmHistoryDate, 0),
+              "live tab holds speed, chart, warnings and date recovery");
+        check(onTab(w.todayCard.total, 1) && onTab(w.monthCard.total, 1) && onTab(w.sessionCard.total, 1)
+              && onTab(w.historyPlot, 1) && onTab(w.statsLabel, 1) && onTab(w.retentionLabel, 1)
+              && onTab(w.findChild<QPushButton *>("historyExport"), 1) && onTab(w.findChild<QPushButton *>("clearHistoryButton"), 1),
+              "traffic tab holds totals and history actions");
+        check(onTab(w.topmost, 2) && onTab(w.closeToTray, 2) && onTab(w.startup, 2) && onTab(w.notifications, 2)
+              && onTab(w.findChild<QPushButton *>("miniOptions"), 2), "settings tab holds preferences");
+        for (int tab = 0; tab < w.tabs->count(); ++tab) {
+            w.tabs->setCurrentIndex(tab);
+            check(w.aboutButton->isVisibleTo(&w) && w.pauseButton->isVisibleTo(&w) && w.adapterSelector->isVisibleTo(&w),
+                  "fixed controls visible on every tab");
+            check(displaySettings().value("window/tab").toInt() == tab, "selected tab saved");
+            // F10 必須在每個分頁都能開啟清除對話方塊，不只按鈕所在分頁。
+            w.activateWindow(); (void)QTest::qWaitForWindowActive(&w);
+            bool opened = false;
+            QTimer::singleShot(200, &w, [&] {
+                if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) { opened = true; dialog->reject(); }
+            });
+            QTest::keyClick(&w, Qt::Key_F10); QTest::qWait(250);
+            check(opened, "F10 shortcut works on every tab");
+            if (!captureDir.isEmpty()) {
+                w.resize(w.minimumSize()); QTest::qWait(50);
+                w.grab().save(captureDir + QString("/v140-minimum-%1.png").arg(tab));
+                w.resize(850, 760); QTest::qWait(30);
+            }
+        }
+        for (const auto &[stored, expected] : {std::pair<QVariant, int>{1, 1}, {99, 2}, {-5, 0}, {"invalid", 0}}) {
+            { auto settings = displaySettings(); settings.setValue("window/tab", stored); settings.sync(); }
+            SpeedWindow restored;
+            check(restored.tabs->currentIndex() == expected, "saved tab restored within valid range");
+        }
+        w.tabs->setCurrentIndex(0);
+    }
+
+    static void verifyTraffic(const QString &captureDir) {
+        struct PaintCounter : QObject {
+            int count = 0;
+            bool eventFilter(QObject *, QEvent *event) override { if (event->type() == QEvent::Paint) ++count; return false; }
+        };
+        QTemporaryDir dir;
+        const QDate today = QDate::currentDate();
+        {
+            SpeedWindow w; w.timer.stop(); w.retentionTimer.stop(); w.clearStatistics(); w.setPaused(true);
+            w.historyStore = history::Store(dir.filePath("traffic.json")); w.historyStore.load(today);
+            for (int i = 0; i < 30; ++i)
+                w.historyStore.addPart(today.addDays(-i), "physical", QStringLiteral("所有實體網卡"), (i % 6 + 1) * 350000000ULL, (i % 4 + 1) * 90000000ULL, 60);
+            w.historyStore.addPart(today, "{removed}", QStringLiteral("已移除網卡"), 5000000, 1000000, 1);
+            w.session.down = 12000000; w.session.up = 3000000;
+            { const QSignalBlocker blocker(w.adapterSelector); w.adapterSelector->setCurrentIndex(0); w.savedAdapter = physicalKey; }
+            w.refreshDisplay(); w.updateHistoryPlot();
+            w.resize(850, 760); SpeedWindow::ensureVisible(&w); w.show(); w.tabs->setCurrentIndex(1); QTest::qWait(80);
+            check(w.historyPlot->isVisible() && w.historyPlot->height() >= 230, "traffic tab shows daily chart");
+            check(w.todayCard.total->text() == "440.000 MB" && w.sessionCard.total->text() == "15.000 MB"
+                  && w.monthCard.total->text() == formatTraffic([&] { const auto m = w.historyStore.totals("physical", QDate(today.year(), today.month(), 1), today); return double(m.down) + double(m.up); }()),
+                  "traffic cards show combined totals");
+            check(w.todayCard.detail->text().contains(downloadColor) && w.todayCard.detail->text().contains(uploadColor)
+                  && w.miniValue->text().contains(downloadColor) && w.miniValue->text().contains(uploadColor)
+                  && w.statsLabel->text().contains(downloadColor), "arrows use download and upload colors");
+            check(!w.downloadValue->toolTip().contains("<"), "tooltips stay plain text");
+            for (QLabel *label : {w.todayCard.detail, w.monthCard.detail, w.sessionCard.detail, w.statsLabel, w.miniValue}) {
+                const QImage image = label->grab().toImage();
+                int warm = 0;
+                for (int y = 0; y < image.height(); ++y)
+                    for (int x = 0; x < image.width(); ++x)
+                        if (const QColor c = image.pixelColor(x, y); c.red() > c.blue() + 8) ++warm;
+                check(warm == 0, "arrow text has no orange fringe");
+            }
+
+            w.historyDays->setCurrentIndex(0); w.historyDays->setCurrentIndex(1);
+            check(w.historyPlot->count == 30 && displaySettings().value("traffic/days").toInt() == 30, "chart days applied and saved");
+            QTest::qWait(50);
+            if (!captureDir.isEmpty()) w.grab().save(captureDir + "/v140-traffic-30days.png");
+            { SpeedWindow restored; check(restored.historyDays->currentData().toInt() == 30 && restored.historyPlot->count == 30, "chart days restored"); }
+            // 啟動後不必等每分鐘計時，圖表就要套用目前網卡的範圍。
+            { SpeedWindow started; check(started.historyPlot->scope == started.adapterSelector->currentData().toString() && !started.historyPlot->scope.isEmpty(), "chart scope ready right after startup"); }
+            w.historyDays->setCurrentIndex(0);
+            check(w.historyPlot->count == 7 && displaySettings().value("traffic/days").toInt() == 7, "seven day chart selected");
+            QTest::qWait(50);
+            if (!captureDir.isEmpty()) w.grab().save(captureDir + "/v140-traffic-7days.png");
+
+            // 每次取樣的更新不重繪圖表；每分鐘計時與跨日才重繪。
+            PaintCounter paints; w.historyPlot->installEventFilter(&paints);
+            for (int i = 0; i < 5; ++i) { w.refreshDisplay(); QTest::qWait(20); }
+            check(paints.count == 0, "sampling refresh does not repaint daily chart");
+            QMetaObject::invokeMethod(&w.retentionTimer, "timeout", Qt::DirectConnection); QTest::qWait(50);
+            check(paints.count > 0, "minute timer repaints daily chart");
+            paints.count = 0; w.plottedDate = today.addDays(-1); w.refreshDisplay(); QTest::qWait(50);
+            check(paints.count > 0 && w.plottedDate == today, "date rollover repaints daily chart");
+            w.historyPlot->removeEventFilter(&paints);
+
+            // 可查看其他有歷史的範圍；切換上方網卡後回到跟隨。
+            check(w.historyPlot->scope == physicalKey, "chart follows header adapter");
+            const int removed = w.historyScope->findData("{removed}");
+            check(removed > 0, "history of removed adapter selectable");
+            w.historyScope->setCurrentIndex(removed);
+            check(w.historyPlot->scope == "{removed}", "chart shows selected history scope");
+            w.unexportedRecords = false;
+            w.adapterSelector->setCurrentIndex(w.adapterSelector->findData(allKey));
+            check(w.historyPlot->scope == allKey && w.historyScope->currentIndex() == 0, "adapter switch updates chart scope");
+            w.adapterSelector->setCurrentIndex(0);
+            check(w.historyPlot->scope == physicalKey, "chart scope returns with adapter");
+            auto *menu = w.findChild<QPushButton *>("historyExport")->menu();
+            check(menu && menu->actions().size() == 3, "daily CSV export offers 7, 30 and all days");
+
+            w.resize(420, 300); QTest::qWait(80);
+            auto *scroll = w.findChild<QScrollArea *>("trafficScroll");
+            check(scroll && scroll->verticalScrollBar()->maximum() > 0, "traffic tab scrolls at minimum size");
+            if (!captureDir.isEmpty()) w.grab().save(captureDir + "/v140-traffic-minimum.png");
+            w.tabs->setCurrentIndex(0); w.hide();
+        }
     }
 
     static void verifyV12(SpeedWindow &w, const QString &captureDir) {
@@ -724,10 +835,23 @@ struct Verification {
 
     static void verifyV121(SpeedWindow &w, const QString &captureDir) {
         w.timer.stop(); w.clearStatistics(); w.showNormal();
+        w.tabs->setCurrentIndex(0);
         auto *scroll = w.findChild<QScrollArea *>("contentScroll");
         for (const QSize size : {QSize(850, 560), QSize(640, 420), QSize(420, 300)}) {
             w.resize(size); QTest::qWait(80);
-            check(scroll && scroll->verticalScrollBar()->maximum() > 0, "small window content scrolls");
+            // 分頁後單頁內容變短，較大的尺寸不一定需要捲動；只要求最小視窗仍可捲動到全部內容。
+            check(scroll && (size != w.minimumSize() || scroll->verticalScrollBar()->maximum() > 0), "small window content scrolls");
+            for (QWidget *fixed : {static_cast<QWidget *>(w.adapterSelector), static_cast<QWidget *>(w.unitSelector),
+                                   static_cast<QWidget *>(w.aboutButton), w.findChild<QWidget *>("adapterInfoButton"),
+                                   static_cast<QWidget *>(w.tabs)}) {
+                const QRect rect(fixed->mapTo(&w, QPoint()), fixed->size());
+                check(w.rect().contains(rect) && fixed->isVisible(), "header and tabs remain in viewport");
+            }
+            // 固定區放不下時，版面會把選單壓到比建議的最小寬度更窄，文字就會被切掉。
+            for (auto *combo : {w.adapterSelector, w.unitSelector})
+                check(combo->width() >= combo->minimumSizeHint().width(),
+                      qPrintable(QStringLiteral("header selector not squeezed: %1 %2/%3").arg(combo->objectName())
+                          .arg(combo->width()).arg(combo->minimumSizeHint().width())));
             for (auto *button : {w.pauseButton, w.exportButton, w.findChild<QPushButton *>("resetButton")}) {
                 const QRect rect(button->mapTo(&w, QPoint()), button->size());
                 check(w.rect().contains(rect) && button->isVisible(), "all footer actions remain in viewport");
@@ -1102,6 +1226,8 @@ struct Verification {
         verifyV13(window, captureDir);
         verifyF10(captureDir);
         verifyAudit(window,captureDir);
+        verifyTabs(window, captureDir);
+        verifyTraffic(captureDir);
         window.session.down = 100;
         // 網卡選單：第一項是所有實體網卡、最後一項是全部介面；切換網卡會清空歷史並記住選擇
         check(window.adapterSelector->count() >= 2, "adapter selector populated");
